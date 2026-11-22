@@ -6,6 +6,9 @@ Creates a new `http.websocket` object of type `"client"` from the given URI.
 
   - `protocols` (optional) should be a lua table containing a sequence of protocols to send to the server
 
+The returned websocket object will be of `.type == "client` and `.readyState == 0`.
+To actually establish the connection, call [`:connect()`](#http.websocket:connect).
+
 
 ### `new_from_stream(stream, headers)` <!-- --> {#http.websocket.new_from_stream}
 
@@ -15,6 +18,12 @@ Attempts to create a new `http.websocket` object of type `"server"` from the giv
   - [`headers`](#http.headers) should be headers of a suspected websocket upgrade request from an HTTP 1 client.
 
 This function does **not** have side effects, and is hence okay to use tentatively.
+
+
+### `websocket.request` <!-- --> {#http.websocket.request}
+
+For a `.type == "client"` websocket in `.readyState == 0`, the [`request`](#http.request) object that will be used to establish the connection.
+You may modify this request object to e.g. add additional headers via `.request.headers:upsert("some-header", "my-value")`
 
 
 ### `websocket.close_timeout` <!-- --> {#http.websocket.close_timeout}
