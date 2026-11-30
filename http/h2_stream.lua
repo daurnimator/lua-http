@@ -2,6 +2,14 @@ local cqueues = require "cqueues"
 local monotime = cqueues.monotime
 local cc = require "cqueues.condition"
 local ce = require "cqueues.errno"
+
+-- A connection whose read side is at EOF with nothing left buffered can never
+-- deliver another frame. Waiting for one would poll the dead connection forever:
+-- step() succeeds on EOF and timeout() stays 0, so no deadline fires either.
+local function connection_read_closed(connection)
+	local socket = connection.socket
+	return socket ~= nil and socket:eof("r") and socket:pending() == 0
+end
 local new_fifo = require "fifo"
 local band = require "http.bit".band
 local bor = require "http.bit".bor
@@ -1219,6 +1227,9 @@ function stream_methods:get_headers(timeout)
 		if self.state == "closed" then
 			return nil, self.rst_stream_error
 		end
+		if connection_read_closed(self.connection) then
+			return nil, ce.strerror(ce.EPIPE), ce.EPIPE
+		end
 		local which = cqueues.poll(self.recv_headers_cond, self.connection, timeout)
 		if which == self.connection then
 			local ok, err, errno = self.connection:step(0)
@@ -1239,6 +1250,9 @@ function stream_methods:get_next_chunk(timeout)
 	while self.chunk_fifo:length() == 0 do
 		if self.state == "closed" or self.state == "half closed (remote)" then
 			return nil, self.rst_stream_error
+		end
+		if connection_read_closed(self.connection) then
+			return nil, ce.strerror(ce.EPIPE), ce.EPIPE
 		end
 		local which = cqueues.poll(self.chunk_cond, self.connection, timeout)
 		if which == self.connection then
@@ -1358,6 +1372,9 @@ function stream_methods:write_chunk(payload, end_stream, timeout)
 	local sent = 0
 	while true do
 		while self.peer_flow_credits <= 0 do
+			if connection_read_closed(self.connection) then
+				return nil, ce.strerror(ce.EPIPE), ce.EPIPE
+			end
 			local which = cqueues.poll(self.peer_flow_credits_change, self.connection, timeout)
 			if which == self.connection then
 				local ok, err, errno = self.connection:step(0)
@@ -1370,6 +1387,9 @@ function stream_methods:write_chunk(payload, end_stream, timeout)
 			timeout = deadline and (deadline-monotime())
 		end
 		while self.connection.peer_flow_credits <= 0 do
+			if connection_read_closed(self.connection) then
+				return nil, ce.strerror(ce.EPIPE), ce.EPIPE
+			end
 			local which = cqueues.poll(self.connection.peer_flow_credits_change, self.connection, timeout)
 			if which == self.connection then
 				local ok, err, errno = self.connection:step(0)
