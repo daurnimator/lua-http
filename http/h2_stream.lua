@@ -34,6 +34,13 @@ for i, s in pairs({
 	known_settings[s] = i
 end
 
+local function peer_flow_credits(stream)
+	if stream.id == 0 then
+		return stream.connection.peer_flow_credits
+	end
+	return stream.peer_flow_credits + stream.connection.peer_settings[known_settings.INITIAL_WINDOW_SIZE] - stream.peer_initial_window_size
+end
+
 local frame_types = {
 	[0x0] = "DATA";
 	[0x1] = "HEADERS";
@@ -151,7 +158,8 @@ function stream_methods:pick_id(id)
 	if id == 0 then
 		self.connection.stream0 = self
 	else
-		self.peer_flow_credits = self.connection.peer_settings[known_settings.INITIAL_WINDOW_SIZE]
+		self.peer_initial_window_size = self.connection.peer_settings[known_settings.INITIAL_WINDOW_SIZE]
+		self.peer_flow_credits = self.peer_initial_window_size
 		self.peer_flow_credits_change:signal()
 		-- Add dependency on stream 0. http2 spec, 5.3.1
 		self.connection.stream0:reprioritise(self)
@@ -343,9 +351,10 @@ function stream_methods:write_data_frame(payload, end_stream, padded, timeout, f
 	payload = pad_len .. payload .. padding
 	-- The entire DATA frame payload is included in flow control,
 	-- including Pad Length and Padding fields if present
+	local stream_peer_flow_credits = peer_flow_credits(self)
 	local new_stream_peer_flow_credits = self.peer_flow_credits - #payload
 	local new_connection_peer_flow_credits = self.connection.peer_flow_credits - #payload
-	if new_stream_peer_flow_credits < 0 or new_connection_peer_flow_credits < 0 then
+	if stream_peer_flow_credits > 2^31-1 or stream_peer_flow_credits - #payload < 0 or new_connection_peer_flow_credits < 0 then
 		h2_errors.FLOW_CONTROL_ERROR("not enough flow credits")
 	end
 	local ok, err, errno = self:write_http2_frame(frame_types.DATA, flags, payload, timeout, flush)
@@ -1093,11 +1102,15 @@ frame_handlers[frame_types.WINDOW_UPDATE] = function(stream, flags, payload, dea
 	else
 		ob = stream
 	end
-	local newval = ob.peer_flow_credits + increment
+	local newval = peer_flow_credits(stream) + increment
 	if newval > 2^31-1 then
 		return nil, h2_errors.FLOW_CONTROL_ERROR:new_traceback("A sender MUST NOT allow a flow-control window to exceed 2^31-1 octets", stream.id ~= 0), ce.EILSEQ
 	end
-	ob.peer_flow_credits = newval
+	if stream.id == 0 then
+		ob.peer_flow_credits = newval
+	else
+		ob.peer_flow_credits = ob.peer_flow_credits + increment
+	end
 	ob.peer_flow_credits_change:signal()
 
 	return true
@@ -1357,8 +1370,8 @@ function stream_methods:write_chunk(payload, end_stream, timeout)
 	local deadline = timeout and (monotime()+timeout)
 	local sent = 0
 	while true do
-		while self.peer_flow_credits <= 0 do
-			local which = cqueues.poll(self.peer_flow_credits_change, self.connection, timeout)
+		while peer_flow_credits(self) <= 0 do
+			local which = cqueues.poll(self.peer_flow_credits_change, self.connection.peer_settings_cond, self.connection, timeout)
 			if which == self.connection then
 				local ok, err, errno = self.connection:step(0)
 				if not ok then
@@ -1368,6 +1381,10 @@ function stream_methods:write_chunk(payload, end_stream, timeout)
 				return nil, ce.strerror(ce.ETIMEDOUT), ce.ETIMEDOUT
 			end
 			timeout = deadline and (deadline-monotime())
+		end
+		local stream_peer_flow_credits = peer_flow_credits(self)
+		if stream_peer_flow_credits > 2^31-1 then
+			h2_errors.FLOW_CONTROL_ERROR("stream flow-control window overflow")
 		end
 		while self.connection.peer_flow_credits <= 0 do
 			local which = cqueues.poll(self.connection.peer_flow_credits_change, self.connection, timeout)
@@ -1382,7 +1399,7 @@ function stream_methods:write_chunk(payload, end_stream, timeout)
 			timeout = deadline and (deadline-monotime())
 		end
 		local SETTINGS_MAX_FRAME_SIZE = self.connection.peer_settings[known_settings.MAX_FRAME_SIZE]
-		local max_available = math.min(self.peer_flow_credits, self.connection.peer_flow_credits, SETTINGS_MAX_FRAME_SIZE)
+		local max_available = math.min(stream_peer_flow_credits, self.connection.peer_flow_credits, SETTINGS_MAX_FRAME_SIZE)
 		if max_available < (#payload - sent) then
 			if max_available > 0 then
 				-- send partial payload
