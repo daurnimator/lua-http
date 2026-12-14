@@ -2,6 +2,14 @@ local cqueues = require "cqueues"
 local monotime = cqueues.monotime
 local cc = require "cqueues.condition"
 local ce = require "cqueues.errno"
+
+-- A connection whose read side is at EOF with nothing left buffered can never
+-- deliver another frame. Waiting for one would poll the dead connection forever:
+-- step() succeeds on EOF and timeout() stays 0, so no deadline fires either.
+local function connection_read_closed(connection)
+	local socket = connection.socket
+	return socket ~= nil and socket:eof("r") and socket:pending() == 0
+end
 local rand = require "openssl.rand"
 local new_fifo = require "fifo"
 local band = require "http.bit".band
@@ -441,6 +449,9 @@ function connection_methods:ping(timeout)
 	assert(self.stream0:write_ping_frame(false, payload, timeout))
 	while self.pongs[payload] do
 		timeout = deadline and (deadline-monotime())
+		if connection_read_closed(self) then
+			return nil, ce.strerror(ce.EPIPE), ce.EPIPE
+		end
 		local which = cqueues.poll(cond, self, timeout)
 		if which == self then
 			local ok, err, errno = self:step(0)
@@ -516,6 +527,9 @@ function connection_methods:settings(tbl, timeout)
 	-- Now wait for ACK
 	while self.send_settings_acked < n do
 		timeout = deadline and (deadline-monotime())
+		if connection_read_closed(self) then
+			return nil, ce.strerror(ce.EPIPE), ce.EPIPE
+		end
 		local which = cqueues.poll(self.send_settings_ack_cond, self, timeout)
 		if which == self then
 			local ok2, err2, errno2 = self:step(0)
