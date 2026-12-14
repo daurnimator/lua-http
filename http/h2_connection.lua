@@ -480,18 +480,6 @@ function connection_methods:set_peer_settings(peer_settings)
 	track the negative flow-control window and MUST NOT send new flow-
 	controlled frames until it receives WINDOW_UPDATE frames that cause
 	the flow-control window to become positive.]]
-	local new_window_size = peer_settings[known_settings.INITIAL_WINDOW_SIZE]
-	if new_window_size then
-		local old_windows_size = self.peer_settings[known_settings.INITIAL_WINDOW_SIZE]
-		local delta = new_window_size - old_windows_size
-		if delta ~= 0 then
-			for _, stream in pairs(self.streams) do
-				stream.peer_flow_credits = stream.peer_flow_credits + delta
-				stream.peer_flow_credits_change:signal()
-			end
-		end
-	end
-
 	merge_settings(self.peer_settings, peer_settings)
 	self.peer_settings_cond:signal()
 end
